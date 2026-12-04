@@ -49,6 +49,32 @@ _MAIN_KB = None          # функция, возвращающая главну
 _BOT_USERNAME = ""
 _reminder_task: Optional[asyncio.Task] = None
 
+# Точки расширения для agency.py (баланс, рефералы, наставники, публикации). Пусто — всё работает как в V5.
+# Ошибка в хуке логируется и НИКОГДА не ломает старый сценарий.
+HOOKS: dict = {}
+
+
+def hook(name: str, *args, default=None):
+    f = HOOKS.get(name)
+    if not f:
+        return default
+    try:
+        return f(*args)
+    except Exception:                                   # noqa: BLE001
+        log.exception("hook %s failed", name)
+        return default
+
+
+async def fire_decision(bot, source: str, source_id: int, admin_id: int, approved: bool):
+    """Заявку одобрили/отклонили (бот или Mini App) → реферальный статус + публикация в закрытый чат."""
+    f = HOOKS.get("decision")
+    if not f:
+        return
+    try:
+        await f(bot, source, source_id, admin_id, approved)
+    except Exception:                                   # noqa: BLE001
+        log.exception("decision hook failed (%s #%s)", source, source_id)
+
 # -------------------- РАНГИ --------------------
 RANK_TITLES = {
     "model": "Модель", "operator": "Оператор", "scout": "Скаут",
@@ -598,8 +624,10 @@ BTN_TOP = "🏆 Рейтинг"
 BTN_TEAM = "👥 Команда"
 BTN_ADMIN = "🛠 Админ-панель"
 BTN_HELP = "❓ Помощь"
+BTN_BALANCE = "💰 Баланс"
+BTN_TRAIN = "📚 Обучение"
 # старые подписи продолжают работать (у людей может висеть прежняя клавиатура)
-MENU_TEXTS = {BTN_REPORT, BTN_PROFILE, BTN_TOP, BTN_TEAM, BTN_ADMIN, BTN_HELP}
+MENU_TEXTS = {BTN_REPORT, BTN_PROFILE, BTN_TOP, BTN_TEAM, BTN_ADMIN, BTN_HELP, BTN_BALANCE, BTN_TRAIN}
 
 
 # -------------------- ПРОФИЛЬ --------------------
@@ -616,22 +644,21 @@ def today_line(uid: int) -> str:
     return f"📝 Сегодня: отчёт {REPORT_STATUS.get(r['status'], r['status'])}"
 
 
-def profile_text(uid: int, show_links: bool) -> str:
+def profile_text(uid: int, show_links: bool, self_view: bool = False) -> str:
     u = get_user(uid)
     if not u:
         return "Пользователь не найден."
     mem = member_team(uid)
     led = teams_led_by(uid)
     L = ["👤 <b>Профиль</b>", f"{who(u)}" + (f" · {esc(u['first_name'])}" if u["first_name"] else ""), "",
-         f"🏅 Ранг: <b>{esc(rank_label(u['rank'], u['level']))}</b>"]
+         f"🏅 Должность: <b>{esc(rank_label(u['rank'], u['level']))}</b>"]
+    L += hook("profile_top", uid, show_links, default=[])
     if mem:
         L.append(f"👥 Команда: «{esc(mem['name'])}» · лидер {who(get_user(mem['leader_id']), mem['leader_id'])}")
     elif not led:
         L.append("👥 Команда: —")
     for t in led:
         L.append(f"👑 Лидер команды «{esc(t['name'])}» · {t['members']} чел.")
-        if show_links:
-            L.append(f"🔗 Ссылка для вступления: <code>{bot_link(t['ref_code'])}</code>")
     req = latest_team_request(uid)
     if req and req["status"] == "pending":
         L.append(f"🙋 Заявка на команду «{esc(req['name'])}»: ⏳ на рассмотрении")
@@ -639,6 +666,8 @@ def profile_text(uid: int, show_links: bool) -> str:
         L += ["", today_line(uid), "", "<b>📊 Статистика</b>",
               f"7 дней: {fmt_tot(user_totals(uid, since7()))}",
               f"Всё время: {fmt_tot(user_totals(uid))}"]
+    if self_view:
+        L += hook("profile_bottom", uid, default=[])
     L += ["", f"<i>В боте с {fmt_dt(u['created_at'])} МСК</i>"]
     return "\n".join(L)
 
@@ -648,10 +677,15 @@ def profile_kb(viewer_id: int, target_id: int):
     if viewer_id == target_id:
         me = get_user(viewer_id)
         my_rank = me["rank"] if me else None
-        rows.append([btn("🪪 Моя анкета", "my:profile"), btn("👥 Список приглашённых", "my:invited")])
-        rows.append([btn("🔄 Заявка на смену роли", "my:role")])
+        extra = hook("profile_rows", viewer_id, default=None)
+        if extra:
+            rows.extend(extra)          # баланс/статистика/ссылки/наставники/обучение + «⚙️ Ещё» (старые кнопки внутри)
+        else:
+            rows.append([btn("🪪 Моя анкета", "my:profile"), btn("👥 Список приглашённых", "my:invited")])
+            rows.append([btn("🔄 Заявка на смену роли", "my:role")])
         if not my_rank:
-            rows.append([btn("📋 Мои заявки", "my:apps")])
+            if not extra:
+                rows.append([btn("📋 Мои заявки", "my:apps")])
             if is_admin(viewer_id):
                 rows.append([btn("🛠 Админ-панель", "adm:home")])
             return kb(rows)
@@ -661,7 +695,8 @@ def profile_kb(viewer_id: int, target_id: int):
         if member_team(viewer_id) or teams_led_by(viewer_id):
             rows.append([btn("👥 Команда", "team:hub")])
         if my_rank in ADDER_RANKS or is_admin(viewer_id):
-            rows.append([btn("🆕 Привести работника", "bw:start")])
+            if is_admin(viewer_id):     # сотрудники приводят людей только по реферальной ссылке
+                rows.append([btn("🆕 Привести работника", "bw:start")])
             if member_team(viewer_id) or teams_led_by(viewer_id) or is_admin(viewer_id):
                 rows.append([btn("➕ Добавить в команду", "jt:start")])
         if my_rank in REQUESTER_RANKS and not is_admin(viewer_id) and not teams_led_by(viewer_id):
@@ -717,7 +752,8 @@ def team_hub(uid: int):
     if led:
         rows.append([btn("📊 Подробная статистика", f"prof:team:{uid}")])
     if u and (u["rank"] in ADDER_RANKS or is_admin(uid)):
-        rows.append([btn("🆕 Привести работника", "bw:start")])
+        if is_admin(uid):
+            rows.append([btn("🆕 Привести работника", "bw:start")])
         if led or mem or is_admin(uid):
             rows.append([btn("➕ Добавить в команду", "jt:start")])
     if u and u["rank"] in REQUESTER_RANKS and not led and not is_admin(uid):
@@ -728,7 +764,7 @@ def team_hub(uid: int):
 
 async def show_profile(target, viewer_id: int, uid: int):
     show_links = viewer_id == uid or is_admin(viewer_id)
-    await show(target, profile_text(uid, show_links), profile_kb(viewer_id, uid))
+    await show(target, profile_text(uid, show_links, self_view=(viewer_id == uid)), profile_kb(viewer_id, uid))
 
 
 # -------------------- РОУТЕРЫ --------------------
@@ -793,22 +829,18 @@ async def cmd_cancel(message: Message, state: FSMContext):
 async def handle_start_payload(message: Message, args: Optional[str], state: FSMContext, user=None) -> bool:
     """Вызывать в начале /start. True — payload обработан, дальше ничего не делать.
     user — реальный пользователь; нужен, когда message пришло из callback (там from_user = бот)."""
+    user = user or message.from_user
+    f = HOOKS.get("start")
+    if f:
+        try:
+            if await f(message, args, user):
+                return True
+        except Exception:                               # noqa: BLE001
+            log.exception("start hook failed")
     if not args:
         return False
-    user = user or message.from_user
     if args == "report":
         await begin_report(message, user.id, state)
-        return True
-    if args.startswith("agency_"):
-        code = args[7:]
-        touch_user(user)
-        with db() as con:
-            link = con.execute("SELECT * FROM agency_ref_links WHERE code=? AND active=1", (code,)).fetchone()
-            if link and int(link["inviter_id"]) != int(user.id):
-                con.execute("INSERT OR IGNORE INTO agency_referrals(code,inviter_id,invited_id,role,status,created_at,reward_cents) VALUES(?,?,?,?,?,?,?)", (code, link["inviter_id"], user.id, link["role"], "registered", utcnow(), 1000 if link["role"]=="scout" else 5000))
-                if con.execute("SELECT changes()").fetchone()[0]:
-                    con.execute("INSERT INTO agency_notifications(user_id,title,body,category,created_at) VALUES(?,?,?,?,?)", (link["inviter_id"], "Новая регистрация по вашей ссылке", f"Пользователь @{user.username or user.id} зарегистрировался как {KIND_TITLES.get(link['role'],link['role'])}. Вознаграждение после начала работы и подтверждения.", "referral", utcnow()))
-        await message.answer("Вы перешли по персональной ссылке VUITTON AGENCY. Подайте заявку на выбранную роль через меню бота.", reply_markup=main_menu_kb(user.id))
         return True
     if args.startswith("ref_"):
         await join_flow(message, args[4:], user)
@@ -1420,6 +1452,9 @@ def admin_menu_text() -> str:
             L.append(f"🙋 запросов на команду — <b>{n_req}</b>")
     else:
         L.append("✅ Всё разобрано, очередей нет.")
+    extra = hook("admin_pending", default=[])
+    if extra:
+        L += ["", "<b>Агентство:</b>"] + extra
     return "\n".join(L)
 
 
@@ -1442,7 +1477,7 @@ def admin_menu_kb():
         # аналитика и настройки
         [btn("📊 Статистика", "adm:stats"), btn("🏆 Рейтинг", "adm:top")],
         [btn("💬 Чаты и напоминания", "adm:chats"), btn("📄 CSV", "adm:csv")],
-    ])
+    ] + hook("admin_rows", default=[]))
 
 
 @admin_router.callback_query(F.data == "adm:grpmenu")
@@ -1751,6 +1786,9 @@ def admin_user_card(uid: int):
         [btn("📋 Отчёты", f"rep:open:{uid}"), btn("⬅️ Назад", "adm:users")],
     ]
     text = profile_text(uid, True)
+    extra_lines, extra_rows = hook("user_card", uid, default=([], []))
+    text += "\n" + "\n".join(extra_lines)
+    rows[-1:-1] = extra_rows
     prof = profile_of(uid)
     if prof:
         text += "\n\n" + profile_card(prof)
@@ -2117,6 +2155,8 @@ def app_card(app_id: int):
     rows = []
     if a["status"] == "pending":
         rows.append([btn("✅ Одобрить", f"adm:appok:{a['id']}"), btn("❌ Отклонить", f"adm:appno:{a['id']}")])
+    if a["status"] == "approved":
+        rows.append([btn("📤 Публикация в чат", f"ax:pubsrc:application:{a['id']}")])
     rows.append([btn("🙍 Пользователь", f"adm:u:{a['user_id']}"), btn("⬅️ Заявки", f"adm:apps:{a['status']}")])
     return text, kb(rows)
 
@@ -2149,6 +2189,7 @@ async def adm_app_decide(cb: CallbackQuery):
         text = f"❌ К сожалению, ваша заявка ({esc(kind_title)}) отклонена."
     await safe_send(cb.bot, a["user_id"], text, reply_markup=main_menu_kb(a["user_id"]))
     track_event(a["user_id"], f"application_{'approved' if approved else 'rejected'}")
+    await fire_decision(cb.bot, "application", aid, cb.from_user.id, approved)
     card, markup = app_card(aid)
     await show(cb, card, markup)
     await cb.answer("Одобрено ✅" if approved else "Отклонено ❌")
@@ -2191,6 +2232,7 @@ async def adm_role_request_decide(cb: CallbackQuery):
         con.execute("UPDATE role_change_requests SET status=?,reviewed_by=?,reviewed_at=? WHERE id=?",("approved" if approved else "rejected",cb.from_user.id,utcnow(),rid))
     if approved: set_rank(r["user_id"],r["new_role"],1)
     await safe_send(cb.bot,r["user_id"],"✅ Заявка на смену роли одобрена. Новая роль активирована." if approved else "❌ Заявка на смену роли отклонена.",reply_markup=main_menu_kb(r["user_id"]))
+    await fire_decision(cb.bot, "role_change", rid, cb.from_user.id, approved)
     await show(cb,"Заявка обработана.",kb([[btn("⬅️ К заявкам", "adm:role_requests")]])); await cb.answer("Готово")
 
 @admin_router.callback_query(F.data.regexp(r"^adm:wp:\d+$"))
@@ -2215,6 +2257,7 @@ async def adm_worker_profile_decide(cb: CallbackQuery):
             if p['team_id']: add_member(p['user_id'], p['team_id'], via_ref=0, added_by=p['added_by'] or cb.from_user.id)
     if p['user_id']:
         await safe_send(cb.bot, p['user_id'], "✅ Ваша анкета одобрена. Роль активирована." if approved else "❌ Ваша анкета отклонена. Обратитесь к пригласившему для исправления.", reply_markup=main_menu_kb(p['user_id']))
+    await fire_decision(cb.bot, "worker_profile", pid, cb.from_user.id, approved)
     await cb.answer("Одобрено" if approved else "Отклонено", show_alert=True)
     await show(cb, f"Анкета #{pid}: {'одобрена' if approved else 'отклонена'}", kb([[btn("⬅️ Админ", "adm:home")]]))
 
@@ -2366,6 +2409,7 @@ async def adm_newmodel_input(message: Message, state: FSMContext):
     if not u["rank"]:
         set_rank(u["user_id"], "model", 1)
     track_event(u["user_id"], "marked_model")
+    await fire_decision(message.bot, "model", u["user_id"], message.from_user.id, True)
     await state.clear()
     await safe_send(message.bot, u["user_id"], "📸 Вас отметили как новую модель. Добро пожаловать!")
     await message.answer(f"✅ {who(u)} отмечен(а) как модель.",
@@ -2579,8 +2623,9 @@ async def send_model_alert(bot: Bot, scout_id: int, comment: str, mode: str, by:
                 mark_blocked_user(uid)
             await asyncio.sleep(0.05)
     with db() as con:
-        con.execute("INSERT INTO model_alerts(scout_id,comment,created_by,created_at) VALUES(?,?,?,?)",
-                    (scout_id, comment, by, utcnow()))
+        cur = con.execute("INSERT INTO model_alerts(scout_id,comment,created_by,created_at) VALUES(?,?,?,?)",
+                          (scout_id, comment, by, utcnow()))
+        res["alert_id"] = cur.lastrowid
     track_event(scout_id, "model_alert")
     return res
 
@@ -2621,6 +2666,27 @@ async def adm_nm(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
+def _nm_kb(pay: bool):
+    rows = [[btn("✅ В группу и в бота", "adm:nmgo:all")],
+            [btn("📣 Только в группу", "adm:nmgo:group"), btn("🤖 Только в бота", "adm:nmgo:bot")],
+            [btn("❌ Отмена", "adm:home")]]
+    label = hook("bonus_label", default="")
+    if label:
+        rows.insert(0, [btn(f"💵 Начислить {label} за модель: " + ("ДА ✅" if pay else "НЕТ"), "adm:nmpay")])
+    return kb(rows)
+
+
+@admin_router.callback_query(AdminFSM.nm_confirm, F.data == "adm:nmpay")
+async def adm_nm_pay_toggle(cb: CallbackQuery, state: FSMContext):
+    pay = not (await state.get_data()).get("pay", True)
+    await state.update_data(pay=pay)
+    try:
+        await cb.message.edit_reply_markup(reply_markup=_nm_kb(pay))
+    except TelegramBadRequest:
+        pass
+    await cb.answer("Деньги будут начислены после нажатия кнопки отправки" if pay else "Без начисления")
+
+
 @admin_router.message(AdminFSM.nm_user, F.text)
 async def adm_nm_input(message: Message, state: FSMContext):
     data = await state.get_data()
@@ -2636,17 +2702,14 @@ async def adm_nm_input(message: Message, state: FSMContext):
         await message.answer("Не нашёл (человек должен был запускать бота). Ещё раз или /cancel.")
         return
     comment = comment[:200]
-    await state.update_data(uid=u["user_id"], comment=comment)
+    await state.update_data(uid=u["user_id"], comment=comment, pay=True)
     await state.set_state(AdminFSM.nm_confirm)
     n_bot = len(model_alert_recipients(u["user_id"]))
     group = "настроена" if ALERT_GROUP_ID else "не задана"
     await message.answer("👀 <b>Предпросмотр:</b>")
     await message.answer(model_alert_text(u, comment))
     await message.answer(f"Куда отправить? Группа: {group} · в боте получат: {n_bot}",
-                         reply_markup=kb([
-                             [btn("✅ В группу и в бота", "adm:nmgo:all")],
-                             [btn("📣 Только в группу", "adm:nmgo:group"), btn("🤖 Только в бота", "adm:nmgo:bot")],
-                             [btn("❌ Отмена", "adm:home")]]))
+                         reply_markup=_nm_kb(True))
 
 
 @admin_router.callback_query(AdminFSM.nm_confirm, F.data.regexp(r"^adm:nmgo:(all|group|bot)$"))
@@ -2655,7 +2718,15 @@ async def adm_nm_go(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await cb.answer("Отправляю…")
     res = await send_model_alert(cb.bot, data["uid"], data.get("comment", ""), cb.data.split(":")[2], cb.from_user.id)
-    await cb.message.answer(alert_result_text(res), reply_markup=kb([[btn("🛠 В админ-панель", "adm:home")]]))
+    text = alert_result_text(res)
+    f = HOOKS.get("model_bonus")
+    if f and data.get("pay", True) and "alert_id" in res:     # деньги — только после явного подтверждения (эта кнопка)
+        try:
+            text += "\n" + await f(cb.bot, data["uid"], res["alert_id"], cb.from_user.id)
+        except Exception:                                   # noqa: BLE001
+            log.exception("model bonus hook failed")
+            text += "\n⚠️ Начисление не выполнено (см. лог)."
+    await cb.message.answer(text, reply_markup=kb([[btn("🛠 В админ-панель", "adm:home")]]))
 
 
 @admin_router.callback_query(F.data.regexp(r"^adm:nmgo:"))
@@ -3266,6 +3337,10 @@ async def cmd_addworker(message: Message, state: FSMContext):
 
 @router.callback_query(F.data.in_({"bw:start", "aw:start"}))
 async def cb_bw_start(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        await state.clear()
+        await cb.answer("Регистрировать людей за них нельзя. Отправьте человеку свою реферальную ссылку: Профиль → «🔗 Реф. ссылки».", show_alert=True)
+        return
     await bw_begin(cb, cb.from_user, state)
     await cb.answer()
 
@@ -3286,6 +3361,10 @@ def _team_for(uid: int, tid: int):
 
 @router.callback_query(F.data.regexp(r"^bw:t:\d+$"))
 async def cb_bw_team(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        await state.clear()
+        await cb.answer("Регистрировать людей за них нельзя. Отправьте человеку свою реферальную ссылку: Профиль → «🔗 Реф. ссылки».", show_alert=True)
+        return
     await state.clear()
     tid = int(cb.data.split(":")[2])
     team = _team_for(cb.from_user.id, tid)
@@ -3302,6 +3381,10 @@ async def cb_bw_team(cb: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.regexp(r"^bw:k:\d+:(scout|operator|model)$"))
 async def cb_bw_kind(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        await state.clear()
+        await cb.answer("Регистрировать людей за них нельзя. Отправьте человеку свою реферальную ссылку: Профиль → «🔗 Реф. ссылки».", show_alert=True)
+        return
     _, _, tid, kind = cb.data.split(":")
     tid = int(tid)
     team = _team_for(cb.from_user.id, tid)
@@ -3455,6 +3538,10 @@ async def cb_bw_back(cb: CallbackQuery, state: FSMContext):
 
 @router.callback_query(BringFSM.confirm, F.data == "bw:ok")
 async def cb_bw_ok(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        await state.clear()
+        await cb.answer("Регистрировать людей за них нельзя. Отправьте человеку свою реферальную ссылку: Профиль → «🔗 Реф. ссылки».", show_alert=True)
+        return
     d = await state.get_data()
     await state.clear()
     if not all(d.get(k) for k in ("fio", "birth", "phone", "kind", "en", "exp", "country")):
@@ -3470,7 +3557,7 @@ async def cb_bw_ok(cb: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith(("bw:hp:", "bw:en:", "bw:noexp", "bw:ok", "bw:notg", "bw:swk")))
 async def cb_bw_stale(cb: CallbackQuery):
-    await cb.answer("Эта форма уже закрыта. Начните заново: «🆕 Привести работника».", show_alert=True)
+    await cb.answer("Эта форма уже закрыта. Начните заново.", show_alert=True)
 
 
 async def bring_worker(bot: Bot, by_id: int, team_id: int, kind: str, a: dict) -> dict:
@@ -3587,8 +3674,8 @@ async def create_join_invite(bot: Bot, by_id: int, team_id: int, ident_text: str
         return _err("Не похоже на @username или ID. Пример: <code>@ivan_petrov</code>.", retry=True)
     target = get_user(parsed[1]) if parsed[0] == "id" else find_user(parsed[1])
     if not target:
-        return _err("Этого человека нет в боте. Если он новый — нажмите «🆕 Привести работника» "
-                    "и заполните анкету.")
+        return _err("Этого человека нет в боте. Если он новый — отправьте ему свою реферальную ссылку "
+                    "(Профиль → «🔗 Реф. ссылки»).")
     tid = target["user_id"]
     if tid == by_id:
         return _err("Себя приглашать не нужно.", retry=True)
@@ -3598,7 +3685,7 @@ async def create_join_invite(bot: Bot, by_id: int, team_id: int, ident_text: str
         return _err("Доступ этого пользователя к боту ограничен.")
     if not target["rank"]:
         return _err(f"{who(target)} ещё не оформлен(а) как сотрудник. Для новых людей — "
-                    f"«🆕 Привести работника».")
+                    f"реферальная ссылка из профиля.")
     if teams_led_by(tid) or target["rank"] in LEADER_RANKS:
         return _err(f"{who(target)} — тимлид, переводит его администратор.")
     cur = member_team(tid)
@@ -3916,6 +4003,7 @@ async def decide_team_request(bot: Bot, rid: int, admin_id: int, approve: bool, 
         if promoted:
             text += "\n\n⬆️ Вам выдан ранг «Младший тимлид 1 ур.»."
         await safe_send(bot, uid, text)
+        await fire_decision(bot, "team", rid, admin_id, True)
         return True, f"Команда «{final}» создана ✅"
     note = (note or "").strip()[:300]
     with db() as con:

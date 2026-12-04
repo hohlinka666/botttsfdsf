@@ -21,8 +21,10 @@ from dotenv import load_dotenv
 
 # Вся админка (/opcaadmin), команды, ранги, отчёты, рассылки, CSV, статистика — в teams.py.
 # Старых админ-хендлеров (/admin, admin:* и т.п.) здесь больше нет.
+import agency
+import agency_core
 from teams import (
-    ADDER_RANKS, BTN_ADMIN, BTN_HELP, BTN_PROFILE, BTN_REPORT, BTN_TEAM, BTN_TOP,
+    ADDER_RANKS, BTN_ADMIN, BTN_BALANCE, BTN_HELP, BTN_PROFILE, BTN_TRAIN, BTN_REPORT, BTN_TEAM, BTN_TOP,
     application_admin_kb, claim_username_invites, count_pending_apps, count_pending_reports,
     count_pending_team_requests, handle_start_payload, init_team_db, latest_team_request, rank_label,
     ENGLISH_LEVELS, age_from, age_problem, parse_birth, parse_country, parse_exp, parse_fio, parse_phone,
@@ -204,6 +206,7 @@ def main_kb(user_id=None):
     if user_rank(user_id):
         kb.append([KeyboardButton(text=BTN_REPORT), KeyboardButton(text=BTN_PROFILE)])
         kb.append([KeyboardButton(text=BTN_TEAM), KeyboardButton(text=BTN_TOP)])
+        kb.append([KeyboardButton(text=BTN_BALANCE), KeyboardButton(text=BTN_TRAIN)])
     else:
         if is_adm:
             kb.append([KeyboardButton(text=BTN_PROFILE), KeyboardButton(text=BTN_TOP)])
@@ -242,6 +245,11 @@ class Apply(StatesGroup):
 
 # Одна анкета для всех ролей: ФИО, дата рождения, телефон, Telegram, английский, опыт, наушники, страна.
 APP_STEPS = ["fio", "birth", "phone", "tg", "en", "exp", "hp", "country"]
+
+
+def steps_for(kind) -> list:
+    """Скаут регистрируется без ФИО и даты рождения; остальные должности — полная анкета как в V5."""
+    return [k for k in APP_STEPS if k not in ("fio", "birth")] if kind == "scout" else APP_STEPS
 APP_PROMPTS = {
     "fio": "Фамилия и имя (например: <i>Иванов Иван</i>)",
     "birth": "Дата рождения в формате <i>ДД.ММ.ГГГГ</i>",
@@ -312,8 +320,6 @@ def help_text(user_id: int) -> str:
     L += ["", "<b>Прочее</b>", "/menu — вернуть кнопки меню", "/cancel — отменить текущее действие"]
     if WEBAPP_URL:
         L.append(f"{BTN_APP} (/app) — то же самое в удобном приложении")
-    if user_id in ADMIN_IDS:
-        L += ["", f"🛠 {BTN_ADMIN} (/opcaadmin) — очереди, команды, рассылки"]
     return "\n".join(L)
 
 
@@ -363,11 +369,20 @@ async def welcome(message: Message, user):
         text = (f"👋 Привет, <b>{name}</b>!\n\nМы набираем операторов чатов и скаутов моделей. "
                 f"Выберите, кем хотите стать — ответить нужно на несколько вопросов.\n"
                 f"Пригласил наставник? Просто перейдите по его ссылке.")
+    custom = agency_core.welcome_template()
+    if custom:                                    # текст, заданный админом в «Настройки»
+        text = agency_core.render_welcome(custom, user.first_name or "друг")
     if uid in ADMIN_IDS:
         n_rep, n_app, n_req = count_pending_reports(), count_pending_apps(), count_pending_team_requests()
         pend = [f"{t} {n}" for t, n in (("🧾 отчётов", n_rep), ("📥 заявок", n_app), ("🙋 запросов команд", n_req)) if n]
         text += "\n\n🛠 Ждёт решения: " + (" · ".join(pend) if pend else "ничего, всё разобрано ✅")
-    await message.answer(text, reply_markup=main_kb(uid))
+    try:
+        await message.answer(text, reply_markup=main_kb(uid))
+    except TelegramAPIError:                      # на случай битой HTML-разметки в пользовательском тексте
+        if not custom:
+            raise
+        log.exception("custom welcome failed, fallback to default")
+        await message.answer(f"👋 Привет, <b>{name}</b>!", reply_markup=main_kb(uid))
 
 
 # -------------------- /start, /help, подписка --------------------
@@ -524,9 +539,9 @@ async def menu_scout(message: Message, state: FSMContext):
 
 
 def question_text(kind: str, idx: int, err: str = "") -> str:
-    key = APP_STEPS[idx]
+    key = steps_for(kind)[idx]
     return (f"📝 <b>Анкета · {KIND_INFO[kind]['title']}</b>\n\n" + (f"⚠️ {err}\n\n" if err else "")
-            + f"<b>Вопрос {idx + 1}/{len(APP_STEPS)}.</b> {APP_PROMPTS[key]}")
+            + f"<b>Вопрос {idx + 1}/{len(steps_for(kind))}.</b> {APP_PROMPTS[key]}")
 
 
 def question_kb(key: str, user, extra=None):
@@ -550,7 +565,7 @@ def question_kb(key: str, user, extra=None):
 
 
 ALL_MENU_TEXTS = {BTN_OPERATOR, BTN_SCOUT, BTN_MODEL, BTN_ABOUT, BTN_APPS, BTN_APP, BTN_HELP,
-                  BTN_PROFILE, BTN_REPORT, BTN_TEAM, BTN_TOP, BTN_ADMIN}
+                  BTN_PROFILE, BTN_REPORT, BTN_TEAM, BTN_TOP, BTN_ADMIN, BTN_BALANCE, BTN_TRAIN}
 
 
 @main_router.callback_query(F.data == "apply:x")
@@ -577,7 +592,7 @@ async def cb_apply(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(Apply.answers)
     await state.update_data(kind=kind, idx=0, answers=[])
-    await cb.message.answer(question_text(kind, 0), reply_markup=question_kb("fio", cb.from_user))
+    await cb.message.answer(question_text(kind, 0), reply_markup=question_kb(steps_for(kind)[0], cb.from_user))
     await cb.answer()
 
 
@@ -592,6 +607,7 @@ async def app_submit(message: Message, user, state: FSMContext, kind: str, answe
         f"Что дальше: админ рассмотрит её вручную, а я сразу напишу вам сюда. "
         f"Следить за статусом можно в «{BTN_APPS}».", reply_markup=main_kb(user.id))
     await notify_admins_new_app(user.id, kind)
+    await agency.on_registered(bot, user.id)
 
 
 async def app_next(message: Message, user, state: FSMContext, answer_line: str):
@@ -600,17 +616,17 @@ async def app_next(message: Message, user, state: FSMContext, answer_line: str):
     kind, idx, answers = data["kind"], data["idx"], data.get("answers", [])
     answers.append(answer_line)
     idx += 1
-    if idx >= len(APP_STEPS):
+    if idx >= len(steps_for(kind)):
         await app_submit(message, user, state, kind, answers)
         return
     await state.update_data(idx=idx, answers=answers, young=False)
-    await message.answer(question_text(kind, idx), reply_markup=question_kb(APP_STEPS[idx], user))
+    await message.answer(question_text(kind, idx), reply_markup=question_kb(steps_for(kind)[idx], user))
 
 
 async def app_ask_again(message: Message, user, state: FSMContext, err: str, extra=None):
     data = await state.get_data()
     await message.answer(question_text(data["kind"], data["idx"], err),
-                         reply_markup=question_kb(APP_STEPS[data["idx"]], user, extra))
+                         reply_markup=question_kb(steps_for(data["kind"])[data["idx"]], user, extra))
 
 
 @main_router.message(Apply.answers, F.text, ~F.text.startswith("/"), ~F.text.in_(ALL_MENU_TEXTS))
@@ -618,11 +634,11 @@ async def apply_answer(message: Message, state: FSMContext):
     data = await state.get_data()
     kind, idx = data.get("kind"), data.get("idx", 0)
     user = message.from_user
-    if kind not in KIND_INFO or idx >= len(APP_STEPS):
+    if kind not in KIND_INFO or idx >= len(steps_for(kind)):
         await state.clear()
         await message.answer("Сессия устарела — начните заново.", reply_markup=main_kb(user.id))
         return
-    key, text = APP_STEPS[idx], message.text.strip()
+    key, text = steps_for(kind)[idx], message.text.strip()
 
     if key == "fio":
         v = parse_fio(text)
@@ -680,7 +696,7 @@ async def apply_answer(message: Message, state: FSMContext):
 async def cb_apply_en(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     i = int(cb.data.split(":")[2])
-    if data.get("idx") != APP_STEPS.index("en") or i >= len(ENGLISH_LEVELS):
+    if data.get("idx") != steps_for(data.get("kind")).index("en") or i >= len(ENGLISH_LEVELS):
         await cb.answer()
         return
     await cb.answer()
@@ -690,7 +706,7 @@ async def cb_apply_en(cb: CallbackQuery, state: FSMContext):
 @main_router.callback_query(Apply.answers, F.data == "apply:noexp")
 async def cb_apply_noexp(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    if data.get("idx") != APP_STEPS.index("exp"):
+    if data.get("idx") != steps_for(data.get("kind")).index("exp"):
         await cb.answer()
         return
     await cb.answer()
@@ -700,7 +716,7 @@ async def cb_apply_noexp(cb: CallbackQuery, state: FSMContext):
 @main_router.callback_query(Apply.answers, F.data == "apply:me")
 async def cb_apply_me(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    if data.get("idx") != APP_STEPS.index("tg"):
+    if data.get("idx") != steps_for(data.get("kind")).index("tg"):
         await cb.answer()
         return
     u = cb.from_user
@@ -711,7 +727,7 @@ async def cb_apply_me(cb: CallbackQuery, state: FSMContext):
 @main_router.callback_query(Apply.answers, F.data.regexp(r"^apply:hp:[01]$"))
 async def cb_apply_hp(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    if data.get("idx") != APP_STEPS.index("hp"):
+    if data.get("idx") != steps_for(data.get("kind")).index("hp"):
         await cb.answer()
         return
     await cb.answer()
@@ -729,10 +745,11 @@ async def cb_apply_switch(cb: CallbackQuery, state: FSMContext):
     if application_for(cb.from_user.id, "scout"):
         await cb.answer("Заявка скаута у вас уже подана — смотрите «📋 Мои заявки».", show_alert=True)
         return
-    answers = list(data.get("answers", [])) + [data["birth_line"]]
-    await state.update_data(kind="scout", answers=answers, idx=APP_STEPS.index("birth") + 1, young=False)
+    # у скаута нет ФИО и даты рождения — уже введённые оператором строки не переносим в заявку
+    answers = [a for a in data.get("answers", []) if not a.startswith(("ФИО", "Дата рождения"))]
+    await state.update_data(kind="scout", answers=answers, idx=0, young=False)
     await cb.answer("Оформляем как скаута")
-    await cb.message.answer(question_text("scout", APP_STEPS.index("birth") + 1),
+    await cb.message.answer(question_text("scout", 0),
                             reply_markup=question_kb("phone", cb.from_user))
 
 
@@ -784,6 +801,7 @@ async def cb_model_interest(cb: CallbackQuery):
         await cb.answer("Ваша заявка уже передана менеджеру.", show_alert=True)
         return
     track(cb.from_user.id, "model_interest")
+    await agency.on_registered(bot, cb.from_user.id)
     await cb.answer("Готово! Менеджер скоро свяжется ✅", show_alert=True)
     text = f"📸 Интерес к модели: {who(get_user(cb.from_user.id), cb.from_user.id)}"
     markup = InlineKeyboardMarkup(inline_keyboard=[
@@ -833,11 +851,11 @@ async def set_commands():
 async def main():
     init_db()
     init_team_db()
-    # Аддитивные таблицы Mini App / финансов создаются поверх существующей SQLite.
-    from webapp import init_agency_extensions
-    init_agency_extensions()
+    agency_core.init_agency_db()                  # безопасные миграции новых таблиц
     dp.include_router(main_router)
     await setup_teams(dp, bot, main_kb)
+    agency.setup()                                # хуки в teams.py
+    dp.include_router(agency.router)
     dp.include_router(fallback_router)
     await set_commands()
     runner = None
