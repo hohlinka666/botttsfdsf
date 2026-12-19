@@ -1,7 +1,0 @@
-.env
-*.sqlite3*
-data/
-__pycache__/
-.pytest_cache/
-.mypy_cache/
-emoji_ids.json
